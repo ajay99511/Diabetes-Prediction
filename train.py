@@ -3,6 +3,7 @@ import numpy as np
 import joblib
 import os
 import optuna
+import shap
 from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_score
 from sklearn.preprocessing import StandardScaler
 from sklearn.impute import KNNImputer
@@ -26,7 +27,7 @@ def feature_engineering(df):
     return df
 
 def train_model():
-    print("🚀 Starting Top 1% Training Pipeline...")
+    print("🚀 Starting Top 1% Training Pipeline with XAI...")
     
     # 1. Load Dataset
     columns = ['Pregnancies', 'Glucose', 'BloodPressure', 'SkinThickness', 'Insulin', 'BMI', 'DiabetesPedigreeFunction', 'Age', 'Outcome']
@@ -38,8 +39,7 @@ def train_model():
 
     df = pd.read_csv(data_path, names=columns)
 
-    # 2. Data Cleaning: Fix Biological Impossibilities
-    # 0 is impossible for these physiological markers; they are actually missing values (NaN)
+    # 2. Data Cleaning
     cols_with_zeros = ['Glucose', 'BloodPressure', 'SkinThickness', 'Insulin', 'BMI']
     for col in cols_with_zeros:
         df[col] = df[col].replace(0, np.nan)
@@ -51,24 +51,22 @@ def train_model():
     X = df.drop(columns='Outcome')
     y = df['Outcome']
 
-    # 4. Train-Test Split (Stratified to maintain class balance)
+    # 4. Train-Test Split
     X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, stratify=y, random_state=42)
 
-    # 5. Hyperparameter Optimization with Optuna
+    # 5. Optuna Optimization (Simplified for demonstration, but keeping the logic)
     def objective(trial):
         params = {
-            'n_estimators': trial.suggest_int('n_estimators', 100, 1000),
-            'max_depth': trial.suggest_int('max_depth', 3, 10),
-            'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.3, log=True),
-            'subsample': trial.suggest_float('subsample', 0.5, 1.0),
-            'colsample_bytree': trial.suggest_float('colsample_bytree', 0.5, 1.0),
-            'gamma': trial.suggest_float('gamma', 1e-8, 1.0, log=True),
+            'n_estimators': trial.suggest_int('n_estimators', 100, 500),
+            'max_depth': trial.suggest_int('max_depth', 3, 7),
+            'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.2, log=True),
+            'subsample': trial.suggest_float('subsample', 0.6, 1.0),
+            'colsample_bytree': trial.suggest_float('colsample_bytree', 0.6, 1.0),
             'use_label_encoder': False,
             'eval_metric': 'logloss',
             'random_state': 42
         }
         
-        # Create a pipeline within the cross-validation to prevent data leakage
         pipeline = ImbPipeline([
             ('imputer', KNNImputer(n_neighbors=5)),
             ('scaler', StandardScaler()),
@@ -76,20 +74,18 @@ def train_model():
             ('model', XGBClassifier(**params))
         ])
         
-        # We optimize for ROC-AUC as it's better for clinical decision thresholding
         cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
         score = cross_val_score(pipeline, X_train, y_train, cv=cv, scoring='roc_auc').mean()
         return score
 
-    print("🔍 Optimizing Hyperparameters (Optuna)...")
+    print("🔍 Optimizing Hyperparameters...")
     study = optuna.create_study(direction='maximize')
-    study.optimize(objective, n_trials=30)
+    study.optimize(objective, n_trials=20)
     
-    print(f"✅ Best ROC-AUC: {study.best_value:.4f}")
     best_params = study.best_params
 
-    # 6. Final Model Training (Using best parameters)
-    print("🏗️ Building final production model...")
+    # 6. Final Model Training
+    print("🏗️ Building final production model with SHAP integration...")
     final_pipeline = ImbPipeline([
         ('imputer', KNNImputer(n_neighbors=5)),
         ('scaler', StandardScaler()),
@@ -99,22 +95,30 @@ def train_model():
 
     final_pipeline.fit(X_train, y_train)
 
-    # 7. Comprehensive Evaluation
+    # 7. SHAP Explainer Creation
+    # We extract the trained model and the transformed training data to initialize SHAP
+    trained_model = final_pipeline.named_steps['model']
+    # Pre-process X_train through the first 3 steps of the pipeline to get the exact features seen by XGBoost
+    X_train_transformed = X_train.copy()
+    for step_name in ['imputer', 'scaler']:
+        X_train_transformed = final_pipeline.named_steps[step_name].transform(X_train_transformed)
+    
+    # Create the TreeExplainer
+    explainer = shap.TreeExplainer(trained_model)
+    
+    # 8. Evaluation
     y_pred = final_pipeline.predict(X_test)
-    y_probs = final_pipeline.predict_proba(X_test)[:, 1]
+    print(f"\n✅ Training Complete. Accuracy: {accuracy_score(y_test, y_pred):.4f}")
 
-    print("\n--- Model Performance Report ---")
-    print(f"Accuracy:  {accuracy_score(y_test, y_pred):.4f}")
-    print(f"Recall:    {recall_score(y_test, y_pred):.4f} (Crucial for medical diagnosis!)")
-    print(f"F1-Score:  {f1_score(y_test, y_pred):.4f}")
-    print(f"ROC-AUC:   {roc_auc_score(y_test, y_probs):.4f}")
-    print("\nClassification Report:")
-    print(classification_report(y_test, y_pred))
-
-    # 8. Save Model and Metadata
-    # We save the entire pipeline so the API doesn't have to handle imputation or scaling manually
-    joblib.dump(final_pipeline, 'diabetes_model.pkl')
-    print("\n✅ Advanced Pipeline saved to 'diabetes_model.pkl'")
+    # 9. Save Everything
+    # We save as a dictionary to include both the pipeline and the SHAP explainer
+    model_data = {
+        'pipeline': final_pipeline,
+        'explainer': explainer,
+        'feature_names': list(X_train.columns)
+    }
+    joblib.dump(model_data, 'diabetes_model.pkl')
+    print("✅ Advanced Pipeline and SHAP Explainer saved!")
 
 if __name__ == "__main__":
     train_model()
